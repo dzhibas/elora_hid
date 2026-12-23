@@ -15,12 +15,14 @@ import { writeFile } from 'fs/promises';
   const page = await context.newPage();
 
   // List of symbols to scrape
-  const symbols = ['EURONEXT-VWCE', 'TSLA', 'GOLD'];
+  const symbols = ['EURONEXT-VWRL', 'TSLA', 'BTCUSD'];
   let fileContent = '';
 
   console.log('Starting batch scrape...');
 
   for (const symbol of symbols) {
+    // Rename EURONEXT-VWRL to VWRL for the file
+    const displaySymbol = symbol === 'EURONEXT-VWRL' ? 'VWRL' : symbol;
     const url = `https://www.tradingview.com/symbols/${symbol}/`;
     process.stdout.write(`Scraping ${symbol}... `); // Print without newline
 
@@ -42,23 +44,27 @@ import { writeFile } from 'fs/promises';
       // Remove thousand separators (commas)
       finalPrice = finalPrice.replace(/,/g, '');
 
-      // Drop decimal points (keep only integer part)
-      finalPrice = finalPrice.split('.')[0];
-      
-      console.log(`Done (${finalPrice})`);
+      // Two decimals is what fits on the keyboard screen, none for prices from 10000 up
+      const price = Number(finalPrice);
+      if (Number.isFinite(price)) finalPrice = price.toFixed(price >= 10000 ? 0 : 2);
 
-      // Rename EURONEXT-VWCE to VWCE for the file
-      const displaySymbol = symbol === 'EURONEXT-VWCE' ? 'VWCE' : symbol;
-      
-      // Determine currency symbol: € for VWCE, $ for others
-      const currency = symbol === 'EURONEXT-VWCE' ? '$' : '$';
+      // Change of the day in percent, optional: the price is still useful without it
+      const changeText = await page
+        .locator('.js-symbol-change-pt')
+        .first()
+        .textContent({ timeout: 3000 })
+        .catch(() => null);
+      // TradingView writes a typographic minus, the keyboard font only has the plain one
+      const change = (changeText ?? '').trim().replace(/\u2212/g, '-');
 
-      fileContent += `${displaySymbol}:${finalPrice}${currency}\n`;
+      console.log(`Done (${finalPrice} ${change})`);
+
+      fileContent += `${displaySymbol}:${finalPrice}:${change}\n`;
 
     } catch (error) {
       console.log('Failed');
       console.error(`  Error scraping ${symbol}:`, error instanceof Error ? error.message : error);
-      fileContent += `${symbol}: ERROR\n`;
+      fileContent += `${displaySymbol}:n/a:\n`;
     }
   }
 

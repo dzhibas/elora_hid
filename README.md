@@ -1,6 +1,6 @@
 # Elora HID interface 
 
-Application to collect data and push it through USB to Elora split keyboard. For now it's just `$TSLA` & `$VWRL.AS` stock prices
+Application to collect data and push it through USB to Elora split keyboard: stock prices with the change of the day, and the input language currently chosen in macOS
 
 On host machine which has keyboard connected:
 1. install rust -> https://www.rust-lang.org/tools/install

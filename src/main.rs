@@ -1,18 +1,19 @@
-use std::{error::Error, path::Path, time::Duration};
+mod keyboard;
+mod language;
+
+use std::{
+    error::Error,
+    path::Path,
+    sync::mpsc::{channel, Sender},
+    thread,
+    time::Duration,
+};
 
 use chrono::{Datelike, Duration as ChronoDuration, Timelike, Utc, Weekday};
 use dotenv::dotenv;
-use hidapi::{DeviceInfo, HidApi};
+use keyboard::Update;
 use tokio::fs;
 use tokio::process::Command;
-
-/// splitkb.com vendor id
-const VENDOR_ID: u16 = 0x8D1D;
-/// Elora product id
-const PRODUCT_ID: u16 = 0x9D9D;
-
-const USAGE_ID: u16 = 0x61;
-const USAGE_PAGE: u16 = 0xFF60;
 
 /// How often to refetch new data when market is open (2 minutes)
 const REFRESH_RATE_MARKET_OPEN_SECS: u64 = 2 * 60;
@@ -25,9 +26,6 @@ const MARKET_OPEN_MINUTE: u32 = 30;
 /// US market close time in UTC (21:00 UTC = 22:00 CET / 10:00 PM CET)
 const MARKET_CLOSE_HOUR: u32 = 21;
 const MARKET_CLOSE_MINUTE: u32 = 0;
-
-/// HID packet size in bytes
-const PACKET_SIZE: usize = 32;
 
 /// File paths and Commands
 const PRICES_FILE_PATH: &str = "prices.txt";
@@ -161,88 +159,41 @@ async fn fetch_prices_from_local_command() -> Result<String, AppError> {
     Ok(trimmed)
 }
 
-/// Converts the raw string into a byte buffer for the keyboard
-/// The buffer must be exactly PACKET_SIZE (32 bytes).
-fn convert_to_buffer(text: String) -> Vec<u8> {
-    // Convert string to bytes
-    let mut buf = text.into_bytes();
-
-    // If it's too long, truncate it
-    if buf.len() > PACKET_SIZE {
-        log::warn!("Output content exceeds {} bytes, truncating.", PACKET_SIZE);
-        buf.truncate(PACKET_SIZE);
-    }
-
-    // If it's too short, pad with 0 (null bytes)
-    if buf.len() < PACKET_SIZE {
-        buf.resize(PACKET_SIZE, 0);
-    }
-
-    buf
-}
-
-/// searches for connected elora keyboard
-fn find_elora_device(api: &HidApi) -> Option<&DeviceInfo> {
-    let device = api.device_list().find(|&dev| {
-        dev.vendor_id() == VENDOR_ID
-            && dev.product_id() == PRODUCT_ID
-            && dev.usage() == USAGE_ID
-            && dev.usage_page() == USAGE_PAGE
-    });
-    device
-}
-
-/// sends stock ticker to keyboard
-async fn send_to_keyboard(text: String) -> Result<(), AppError> {
-    log::info!("Sending to usb keyboard");
-
-    let api = HidApi::new()?;
-    let device = find_elora_device(&api);
-
-    if device.is_none() {
-        return Err("Device disconnected".into());
-    }
-
-    let device = device.unwrap().open_device(&api);
-    let buf = convert_to_buffer(text);
-
-    // Write to device
-    device?.write(&buf)?;
-
-    // Debug logging to see what we actually sent
-    let debug_str: String = buf
-        .iter()
-        .map(|&b| {
-            if (32..=126).contains(&b) {
-                b as char
-            } else {
-                '.' // Represent null/control bytes as dots
-            }
+/// Turns lines of `NAME:PRICE:CHANGE` into screen lines:
+/// name on the left, price and change lined up on the right
+fn format_prices(content: &str) -> Vec<String> {
+    content
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .take(keyboard::PRICE_LINES)
+        .map(|line| {
+            let mut parts = line.split(':').map(str::trim);
+            let name = parts.next().unwrap_or("");
+            let price = parts.next().unwrap_or("");
+            let change = parts.next().unwrap_or("");
+            format!("{:<6.6}{:>7}{:>8}", name, price, change)
         })
-        .collect();
-    log::debug!("Buffer sent to HID device: {}", debug_str);
+        .collect()
+}
 
+/// Fetches prices and hands them over to the keyboard thread
+async fn run(updates: &Sender<Update>) -> Result<(), AppError> {
+    let content = fetch_prices_from_local_command().await?;
+    updates.send(Update::Prices(format_prices(&content)))?;
     Ok(())
 }
 
-/// Main worker which fetches stuff and sends it to keyboard
-async fn run() -> Result<(), AppError> {
-    // 1. Execute command and read file
-    match fetch_prices_from_local_command().await {
-        Ok(content) => {
-            // 2. Send to keyboard
-            send_to_keyboard(content).await?;
-            Ok(())
+/// Keeps fetching prices, more often while the market is open
+async fn price_loop(updates: Sender<Update>) {
+    loop {
+        if let Err(e) = run(&updates).await {
+            log::error!("Run failed (will retry next cycle): {}", e);
         }
-        Err(e) => {
-            // We return error here so main loop can log it, but we don't crash
-            Err(e)
-        }
+        tokio::time::sleep(get_refresh_rate()).await;
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     dotenv().ok();
     env_logger::init();
 
@@ -256,47 +207,39 @@ async fn main() {
 "
     );
 
-    let api_check = HidApi::new();
-    if let Ok(api) = api_check {
-        if find_elora_device(&api).is_none() {
-            log::warn!("Elora keyboard not detected at startup. Will retry in loop.");
+    let (updates, receiver) = channel();
+    thread::spawn(move || keyboard::run(receiver));
+
+    let price_updates = updates.clone();
+    thread::spawn(move || {
+        tokio::runtime::Runtime::new()
+            .expect("Failed to start tokio")
+            .block_on(price_loop(price_updates))
+    });
+
+    // macOS only reports language changes on the main thread, so this one stays here
+    language::watch(move |code| {
+        if updates.send(Update::Language(code)).is_err() {
+            log::error!("Keyboard thread has stopped");
         }
-    }
-
-    loop {
-        // Run logic
-        if let Err(e) = run().await {
-            log::error!("Run failed (will retry next cycle): {}", e);
-        }
-
-        // Recalculate refresh rate based on market hours
-        let refresh_rate = get_refresh_rate();
-
-        let mut interval = tokio::time::interval(refresh_rate);
-        interval.reset(); // Align interval
-        interval.tick().await; // Wait for next tick
-    }
+    });
 }
 
 #[test]
-fn testing_conversion_to_buffer_truncation() {
-    let input = "This string is way too long for the 32 byte limit".to_string();
-    let buf = convert_to_buffer(input);
-    assert_eq!(buf.len(), PACKET_SIZE);
-
-    // Check if it truncated correctly
-    let string_part = std::str::from_utf8(&buf).unwrap();
-    assert_eq!(string_part, "This string is way too long for ");
+fn testing_format_prices() {
+    let lines = format_prices("VWRL:170.22:+0.62%\nTSLA:392.16:-12.16%\nBTCUSD:123456:+0.27%\n");
+    assert_eq!(
+        lines,
+        [
+            "VWRL   170.22  +0.62%",
+            "TSLA   392.16 -12.16%",
+            "BTCUSD 123456  +0.27%",
+        ]
+    );
+    assert!(lines.iter().all(|l| l.len() == keyboard::SCREEN_COLS));
 }
 
 #[test]
-fn testing_conversion_to_buffer_padding() {
-    let input = "Short".to_string();
-    let buf = convert_to_buffer(input);
-    assert_eq!(buf.len(), PACKET_SIZE);
-
-    // Check content
-    assert_eq!(buf[0], b'S');
-    assert_eq!(buf[4], b't');
-    assert_eq!(buf[5], 0); // Padding starts
+fn testing_format_prices_without_change() {
+    assert_eq!(format_prices("TSLA: n/a"), ["TSLA      n/a        "]);
 }
