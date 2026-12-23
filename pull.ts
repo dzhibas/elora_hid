@@ -15,7 +15,7 @@ import { writeFile } from 'fs/promises';
   const page = await context.newPage();
 
   // List of symbols to scrape
-  const symbols = ['EURONEXT-VWRL', 'TSLA', 'GOLD'];
+  const symbols = ['EURONEXT-VWCE', 'TSLA', 'GOLD'];
   let fileContent = '';
 
   console.log('Starting batch scrape...');
@@ -47,11 +47,11 @@ import { writeFile } from 'fs/promises';
       
       console.log(`Done (${finalPrice})`);
 
-      // Rename EURONEXT-VWRL to VWRL for the file
-      const displaySymbol = symbol === 'EURONEXT-VWRL' ? 'VWRL' : symbol;
+      // Rename EURONEXT-VWCE to VWCE for the file
+      const displaySymbol = symbol === 'EURONEXT-VWCE' ? 'VWCE' : symbol;
       
-      // Determine currency symbol: € for VWRL, $ for others
-      const currency = symbol === 'EURONEXT-VWRL' ? '$' : '$';
+      // Determine currency symbol: € for VWCE, $ for others
+      const currency = symbol === 'EURONEXT-VWCE' ? '$' : '$';
 
       fileContent += `${displaySymbol}:${finalPrice}${currency}\n`;
 
